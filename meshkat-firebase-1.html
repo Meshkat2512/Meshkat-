@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0"/>
+<title>Meshkat — সবার সাথে সংযুক্ত</title>
+<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Exo+2:wght@800;900&display=swap" rel="stylesheet"/>
+
+<!-- Firebase SDK -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, updateProfile } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, collection, addDoc, getDocs, onSnapshot, doc, updateDoc, deleteDoc, arrayUnion, arrayRemove, serverTimestamp, query, orderBy, getDoc } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getStorage, ref, uploadBytesResumable, getDownloadURL } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-storage.js";
+
+// ══════════════════════════════════════════════════
+// ⚙️  FIREBASE CONFIG — আপনার নিজের config দিন
+//     https://console.firebase.google.com
+// ══════════════════════════════════════════════════
+const firebaseConfig = {
+  apiKey:            "AIzaSyAkgd77rhttwcQ621Jx_27qO-3UuyrPBj4",
+  authDomain:        "meshkat-23ce0.firebaseapp.com",
+  projectId:         "meshkat-23ce0",
+  storageBucket:     "meshkat-23ce0.firebasestorage.app",
+  messagingSenderId: "1054653129165",
+  appId:             "1:1054653129165:web:d986d607c3e13873f02484",
+  measurementId:     "G-RE9H7MH7BN"
+};
+
+// ── Init ─────────────────────────────────────────
+let app, auth, db, storage;
+let FIREBASE_OK = false;
+try {
+  app     = initializeApp(firebaseConfig);
+  auth    = getAuth(app);
+  db      = getFirestore(app);
+  storage = getStorage(app);
+  FIREBASE_OK = true;
+} catch(e) { console.warn("Firebase init error:", e); }
+
+// ══════════════════════════════════════════════════
+// GLOBAL STATE
+// ══════════════════════════════════════════════════
+let currentUser = null;
+let unsubPosts  = null;
+
+// ══════════════════════════════════════════════════
+// HELPERS
+// ══════════════════════════════════════════════════
+const $ = id => document.getElementById(id);
+const show = id => { const el=$(id); if(el) el.style.display="flex"; };
+const hide = id => { const el=$(id); if(el) el.style.display="none"; };
+const showBlock = id => { const el=$(id); if(el) el.style.display="block"; };
+
+function toast(msg, type="success") {
+  const t = document.createElement("div");
+  const colors = {success:"linear-gradient(135deg,#00C9A7,#00A3FF)", error:"linear-gradient(135deg,#FF6B6B,#FF4D8D)", info:"linear-gradient(135deg,#A78BFA,#6C5CE7)"};
+  t.style.cssText = `position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:${colors[type]||colors.success};color:#fff;padding:11px 24px;border-radius:30px;font-weight:700;font-size:13px;z-index:9999;box-shadow:0 8px 32px rgba(0,0,0,0.25);white-space:nowrap;font-family:'Hind Siliguri',sans-serif;animation:toastIn .3s cubic-bezier(.34,1.56,.64,1);max-width:90vw;text-align:center;`;
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(()=>t.remove(), 2800);
+}
+
+function timeAgo(ts) {
+  if (!ts) return "এইমাত্র";
+  const d = ts.toDate ? ts.toDate() : new Date(ts);
+  const s = Math.floor((Date.now()-d)/1000);
+  if(s<60) return "এইমাত্র";
+  if(s<3600) return `${Math.floor(s/60)} মিনিট আগে`;
+  if(s<86400) return `${Math.floor(s/3600)} ঘন্টা আগে`;
+  return `${Math.floor(s/86400)} দিন আগে`;
+}
+
+function avatar(name, color, size=40) {
+  const initials = (name||"?").split(" ").map(w=>w[0]).slice(0,2).join("").toUpperCase();
+  return `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${color||"#00C9A7"};display:flex;align-items:center;justify-content:center;color:#fff;font-weight:900;font-size:${Math.floor(size*0.33)}px;flex-shrink:0;border:2px solid rgba(255,255,255,0.2)">${initials}</div>`;
+}
+
+// ══════════════════════════════════════════════════
+// UPLOAD FILE TO FIREBASE STORAGE
+// ══════════════════════════════════════════════════
+async function uploadFile(file, path, onProgress) {
+  if (!FIREBASE_OK) {
+    // Demo mode: use local blob URL
+    return URL.createObjectURL(file);
+  }
+  const storageRef = ref(storage, path);
+  const task = uploadBytesResumable(storageRef, file);
+  return new Promise((resolve, reject) => {
+    task.on("state_changed",
+      snap => onProgress && onProgress(Math.round(snap.bytesTransferred/snap.totalBytes*100)),
+      reject,
+      () => getDownloadURL(task.snapshot.ref).then(resolve)
+    );
+  });
+}
+
+// ══════════════════════════════════════════════════
+// AUTH FUNCTIONS
+// ══════════════════════════════════════════════════
+async function doLogin(email, pass) {
+  if (!FIREBASE_OK) {
+    // Demo mode
+    const demo = [{name:"Meshkat User",email:"meshkat@gmail.com",pass:"1234",color:"#00C9A7"},{name:"Rafiq Ahmed",email:"rafiq@gmail.com",pass:"1234",color:"#FF6B6B"}];
+    const u = demo.find(d=>d.email===email&&d.pass===pass);
+    if (!u) throw new Error("ইমেইল বা পাসওয়ার্ড ভুল!");
+    currentUser = { uid:"demo_"+u.email, displayName:u.name, email:u.email, color:u.color, photoURL:null };
+    return currentUser;
+  }
+  const cred = await signInWithEmailAndPassword(auth, email, pass);
+  const snap = await getDoc(doc(db,"users",cred.user.uid));
+  currentUser = { uid:cred.user.uid, displayName:cred.user.displayName, email:cred.user.email, color:snap.data()?.color||"#00C9A7", photoURL:cred.user.photoURL };
+  return currentUser;
+}
+
+async function doRegister(name, email, pass) {
+  const colors = ["#00C9A7","#FF6B6B","#A78BFA","#FBBF24","#34D399","#00A3FF"];
+  const color = colors[Math.floor(Math.random()*colors.length)];
+  if (!FIREBASE_OK) {
+    currentUser = { uid:"demo_"+Date.now(), displayName:name, email, color, photoURL:null };
+    return currentUser;
+  }
+  const cred = await createUserWithEmailAndPassword(auth, email, pass);
+  await updateProfile(cred.user, { displayName: name });
+  await addDoc(collection(db,"users"), { uid:cred.user.uid, name, email, color, createdAt:serverTimestamp() });
+  currentUser = { uid:cred.user.uid, displayName:name, email, color, photoURL:null };
+  return currentUser;
+}
+
+async function doLogout() {
+  if (FIREBASE_OK) await signOut(auth);
+  currentUser = null;
+  if (unsubPosts) { unsubPosts(); unsubPosts=null; }
+  renderLogin();
+}
+
+// ══════════════════════════════════════════════════
+// POSTS FUNCTIONS
+// ══════════════════════════════════════════════════
+async function createPost(text, mediaURL, mediaType, feeling, location, privacy) {
+  const post = {
+    userId: currentUser.uid,
+    userName: currentUser.displayName,
+    userColor: currentUser.color,
+    text, mediaURL, mediaType, feeling, location, privacy,
+    likes: [], comments: [], shares: 0,
+    createdAt: FIREBASE_OK ? serverTimestamp() : new Date().toISOString()
+  };
+  if (FIREBASE_OK) {
+    await addDoc(collection(db,"posts"), post);
+  } else {
+    // Local demo mode
+    const localPosts = JSON.parse(localStorage.getItem("meshkat_posts")||"[]");
+    localPosts.unshift({...post, id:"local_"+Date.now(), createdAt:new Date().toISOString()});
+    localStorage.setItem("meshkat_posts", JSON.stringify(localPosts));
+    renderFeed();
+  }
+}
+
+async function likePost(postId, isLiked) {
+  if (FIREBASE_OK) {
+    const ref_ = doc(db,"posts",postId);
+    await updateDoc(ref_, { likes: isLiked ? arrayRemove(currentUser.uid) : arrayUnion(currentUser.uid) });
+  } else {
+    const posts = JSON.parse(localStorage.getItem("meshkat_posts")||"[]");
+    const p = posts.find(x=>x.id===postId);
+    if (!p) return;
+    if (isLiked) p.likes = p.likes.filter(x=>x!==currentUser.uid);
+    else p.likes.push(currentUser.uid);
+    localStorage.setItem("meshkat_posts", JSON.stringify(posts));
+    renderFeed();
+  }
+}
+
+async function addComment(postId, text) {
+  const comment = { userId:currentUser.uid, userName:currentUser.displayName, userColor:currentUser.color, text, createdAt:new Date().toISOString() };
+  if (FIREBASE_OK) {
+    const ref_ = doc(db,"posts",postId);
+    await updateDoc(ref_, { comments: arrayUnion(comment) });
+  } else {
+    const posts = JSON.parse(localStorage.getItem("meshkat_posts")||"[]");
+    const p = posts.find(x=>x.id===postId);
+    if (!p) return;
+    p.comments.push(comment);
+    localStorage.setItem("meshkat_posts", JSON.stringify(posts));
+    renderFeed();
+  }
+}
+
+async function deletePost(postId) {
+  if (FIREBASE_OK) {
+    await deleteDoc(doc(db,"posts",postId));
+  } else {
+    const posts = JSON.parse(localStorage.getItem("meshkat_posts")||"[]");
+    localStorage.setItem("meshkat_posts", JSON.stringify(posts.filter(p=>p.id!==postId)));
+    renderFeed();
+  }
+}
+
+function subscribePosts(callback) {
+  if (FIREBASE_OK) {
+    const q = query(collection(db,"posts"), orderBy("createdAt","desc"));
+    return onSnapshot(q, snap => {
+      const posts = snap.docs.map(d=>({id:d.id,...d.data()}));
+      callback(posts);
+    });
+  } else {
+    // Poll local storage
+    callback(JSON.parse(localStorage.getItem("meshkat_posts")||"[]"));
+    return ()=>{};
+  }
+}
+
+// ══════════════════════════════════════════════════
+// RENDER SCREENS
+// ══════════════════════════════════════════════════
+
+// ─── SPLASH ──────────────────────────────────────
+function renderSplash() {
+  document.body.innerHTML = `
+  <div style="position:fixed;inset:0;background:#050510;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:9999">
+    <div style="font-family:'Exo 2',sans-serif;font-size:52px;font-weight:900;background:linear-gradient(135deg,#00C9A7,#00A3FF,#A78BFA);-webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:-2px;animation:splashPop .7s cubic-bezier(.34,1.56,.64,1)">Meshkat</div>
+    <div style="color:#ffffff50;font-size:14px;margin-top:10px;font-family:'Hind Siliguri',sans-serif;animation:fadeIn .8s .4s both">সবার সাথে সংযুক্ত থাকুন</div>
+    <div style="position:absolute;bottom:60px;display:flex;flex-direction:column;align-items:center;gap:10px">
+      <div style="width:36px;height:36px;border:3px solid #00C9A7;border-top-color:transparent;border-radius:50%;animation:spin 1s linear infinite"></div>
+      <div style="color:#ffffff30;font-size:11px;font-family:'Hind Siliguri',sans-serif">লোড হচ্ছে...</div>
+    </div>
+  </div>`;
+  addGlobalStyles();
+  setTimeout(()=>{ FIREBASE_OK ? checkAuthState() : renderLogin(); }, 2000);
+}
+
+function checkAuthState() {
+  onAuthStateChanged(auth, async user => {
+    if (user) {
+      const snap = await getDoc(doc(db,"users",user.uid)).catch(()=>null);
+      currentUser = { uid:user.uid, displayName:user.displayName||"User", email:user.email, color:snap?.data()?.color||"#00C9A7", photoURL:user.photoURL };
+      renderApp();
+    } else {
+      renderLogin();
+    }
+  });
+}
+
+// ─── LOGIN ────────────────────────────────────────
+function renderLogin() {
+  document.body.innerHTML = `
+  <div style="min-height:100vh;background:#050510;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;font-family:'Hind Siliguri',sans-serif">
+    <div style="width:100%;max-width:400px">
+      <div style="text-align:center;margin-bottom:36px">
+        <div style="font-family:'Exo 2',sans-serif;font-size:46px;font-weight:900;background:linear-gradient(135deg,#00C9A7,#00A3FF);-webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:-2px">Meshkat</div>
+        <div style="color:#ffffff50;font-size:14px;margin-top:6px">সবার সাথে সংযুক্ত থাকুন 🌐</div>
+      </div>
+      <div style="background:#0e0e1e;border-radius:24px;padding:28px;box-shadow:0 24px 80px rgba(0,0,0,0.5)">
+        <h2 style="color:#fff;font-size:22px;font-weight:800;margin-bottom:4px">লগইন করুন</h2>
+        <p style="color:#ffffff40;font-size:13px;margin-bottom:24px">আপনার Meshkat অ্যাকাউন্টে প্রবেশ করুন</p>
+        <input id="loginEmail" type="email" placeholder="ইমেইল অ্যাড্রেস" style="width:100%;background:#07071a;border:1.5px solid #ffffff10;border-radius:12px;padding:13px 16px;color:#fff;font-size:14px;outline:none;margin-bottom:12px;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#ffffff10'"/>
+        <div style="position:relative;margin-bottom:8px">
+          <input id="loginPass" type="password" placeholder="পাসওয়ার্ড" style="width:100%;background:#07071a;border:1.5px solid #ffffff10;border-radius:12px;padding:13px 48px 13px 16px;color:#fff;font-size:14px;outline:none;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#ffffff10'" onkeydown="if(event.key==='Enter')doLoginClick()"/>
+          <button onclick="togglePass('loginPass',this)" style="position:absolute;right:14px;top:50%;transform:translateY(-50%);border:none;background:transparent;color:#ffffff50;cursor:pointer;font-size:16px">👁</button>
+        </div>
+        <button onclick="toast('পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে 📧')" style="background:none;border:none;color:#00C9A7;font-size:13px;font-weight:700;cursor:pointer;margin-bottom:20px;padding:0;font-family:'Hind Siliguri',sans-serif">পাসওয়ার্ড ভুলে গেছেন?</button>
+        <button id="loginBtn" onclick="doLoginClick()" style="width:100%;padding:14px;border-radius:14px;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;font-weight:900;font-size:16px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">লগইন করুন →</button>
+        <div style="display:flex;align-items:center;gap:12px;margin:20px 0"><div style="flex:1;height:1px;background:#ffffff10"></div><span style="color:#ffffff25;font-size:12px">অথবা ডেমো দিয়ে চেষ্টা করুন</span><div style="flex:1;height:1px;background:#ffffff10"></div></div>
+        <div style="display:flex;gap:8px">
+          <button onclick="quickLogin('meshkat@gmail.com','1234')" style="flex:1;padding:10px;border-radius:12px;border:1px solid #ffffff10;background:#07071a;color:#00C9A7;font-weight:700;font-size:12px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">👤 Demo 1</button>
+          <button onclick="quickLogin('rafiq@gmail.com','1234')" style="flex:1;padding:10px;border-radius:12px;border:1px solid #ffffff10;background:#07071a;color:#FF6B6B;font-weight:700;font-size:12px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">👤 Demo 2</button>
+        </div>
+      </div>
+      <button onclick="renderRegister()" style="display:block;width:100%;margin-top:14px;padding:14px;border-radius:14px;border:1.5px solid #00C9A7;background:transparent;color:#00C9A7;font-weight:800;font-size:15px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">নতুন অ্যাকাউন্ট তৈরি করুন</button>
+      ${!FIREBASE_OK ? `<div style="margin-top:16px;padding:12px 16px;background:#1a0a00;border:1px solid #FF6B6B44;border-radius:12px;color:#FF6B6B;font-size:12px;line-height:1.6;text-align:center">⚠️ <b>Demo Mode:</b> Firebase config সেট করা নেই। ভিডিও/ছবি শুধু আপনার ডিভাইসে দেখা যাবে।<br>Real backend এর জন্য নিচের গাইড দেখুন।</div>` : ""}
+    </div>
+  </div>`;
+  addGlobalStyles();
+  window.doLoginClick = async () => {
+    const email = $("loginEmail").value.trim();
+    const pass  = $("loginPass").value;
+    if(!email||!pass){toast("ইমেইল ও পাসওয়ার্ড দিন","error");return;}
+    const btn = $("loginBtn"); btn.textContent="লগইন হচ্ছে..."; btn.disabled=true;
+    try { await doLogin(email,pass); renderApp(); toast(`স্বাগতম! 👋`); }
+    catch(e) { toast(e.message||"লগইন ব্যর্থ হয়েছে","error"); btn.textContent="লগইন করুন →"; btn.disabled=false; }
+  };
+  window.quickLogin = async (e,p) => { $("loginEmail").value=e; $("loginPass").value=p; await window.doLoginClick(); };
+  window.togglePass = (id,btn) => { const el=$(id); el.type=el.type==="password"?"text":"password"; btn.textContent=el.type==="password"?"👁":"🙈"; };
+}
+
+// ─── REGISTER ─────────────────────────────────────
+function renderRegister() {
+  document.body.innerHTML = `
+  <div style="min-height:100vh;background:#050510;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;font-family:'Hind Siliguri',sans-serif">
+    <div style="width:100%;max-width:400px">
+      <button onclick="renderLogin()" style="background:none;border:none;color:#00C9A7;font-size:14px;font-weight:700;cursor:pointer;margin-bottom:20px;padding:0;font-family:'Hind Siliguri',sans-serif">← ফিরে যান</button>
+      <div style="background:#0e0e1e;border-radius:24px;padding:28px;box-shadow:0 24px 80px rgba(0,0,0,0.5)">
+        <h2 style="color:#fff;font-size:22px;font-weight:800;margin-bottom:20px">নতুন অ্যাকাউন্ট তৈরি করুন</h2>
+        ${["regName:text:আপনার পূর্ণ নাম","regEmail:email:ইমেইল অ্যাড্রেস","regPhone:tel:ফোন নম্বর"].map(f=>{const[id,type,ph]=f.split(":");return`<input id="${id}" type="${type}" placeholder="${ph}" style="width:100%;background:#07071a;border:1.5px solid #ffffff10;border-radius:12px;padding:13px 16px;color:#fff;font-size:14px;outline:none;margin-bottom:12px;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#ffffff10'"/>`;}).join("")}
+        <div style="position:relative;margin-bottom:12px">
+          <input id="regPass" type="password" placeholder="পাসওয়ার্ড (কমপক্ষে ৬ ক্যারেক্টার)" style="width:100%;background:#07071a;border:1.5px solid #ffffff10;border-radius:12px;padding:13px 48px 13px 16px;color:#fff;font-size:14px;outline:none;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#ffffff10'"/>
+          <button onclick="togglePass('regPass',this)" style="position:absolute;right:14px;top:50%;transform:translateY(-50%);border:none;background:transparent;color:#ffffff50;cursor:pointer;font-size:16px">👁</button>
+        </div>
+        <input id="regPass2" type="password" placeholder="পাসওয়ার্ড নিশ্চিত করুন" style="width:100%;background:#07071a;border:1.5px solid #ffffff10;border-radius:12px;padding:13px 16px;color:#fff;font-size:14px;outline:none;margin-bottom:20px;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#ffffff10'"/>
+        <button id="regBtn" onclick="doRegisterClick()" style="width:100%;padding:14px;border-radius:14px;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;font-weight:900;font-size:16px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">✅ অ্যাকাউন্ট তৈরি করুন</button>
+      </div>
+    </div>
+  </div>`;
+  addGlobalStyles();
+  window.doRegisterClick = async () => {
+    const name=document.getElementById("regName").value.trim(), email=document.getElementById("regEmail").value.trim(), pass=document.getElementById("regPass").value, pass2=document.getElementById("regPass2").value;
+    if(!name||!email||!pass){toast("সব তথ্য পূরণ করুন","error");return;}
+    if(pass!==pass2){toast("পাসওয়ার্ড মিলছে না!","error");return;}
+    if(pass.length<6){toast("পাসওয়ার্ড কমপক্ষে ৬ ক্যারেক্টার হতে হবে","error");return;}
+    const btn=document.getElementById("regBtn");btn.textContent="তৈরি হচ্ছে...";btn.disabled=true;
+    try{await doRegister(name,email,pass);renderApp();toast("অ্যাকাউন্ট তৈরি হয়েছে! 🎉");}
+    catch(e){toast(e.message||"রেজিস্ট্রেশন ব্যর্থ","error");btn.textContent="✅ অ্যাকাউন্ট তৈরি করুন";btn.disabled=false;}
+  };
+}
+
+// ══════════════════════════════════════════════════
+// MAIN APP
+// ══════════════════════════════════════════════════
+let currentTab = "home";
+
+function renderApp() {
+  document.body.innerHTML = `
+  <div id="appRoot" style="max-width:520px;margin:0 auto;min-height:100vh;background:#f0f2f5;font-family:'Hind Siliguri',sans-serif;position:relative">
+    <!-- TOP BAR -->
+    <div id="topBar" style="position:sticky;top:0;z-index:500;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,0.08)">
+      <div style="display:flex;align-items:center;padding:10px 14px;gap:10px">
+        <span style="flex:1;font-family:'Exo 2',sans-serif;font-size:22px;font-weight:900;background:linear-gradient(135deg,#00C9A7,#00A3FF);-webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:-1px">Meshkat</span>
+        <button onclick="setTab('search')" style="width:38px;height:38px;border-radius:50%;border:none;background:#f5f5f5;cursor:pointer;font-size:18px">🔍</button>
+        <div style="position:relative">
+          <button onclick="setTab('messenger')" style="width:38px;height:38px;border-radius:50%;border:none;background:#f5f5f5;cursor:pointer;font-size:18px">💬</button>
+          <div style="position:absolute;top:-2px;right:-2px;width:16px;height:16px;border-radius:50%;background:#FF6B6B;color:#fff;font-size:9px;font-weight:900;display:flex;align-items:center;justify-content:center;border:2px solid #fff">3</div>
+        </div>
+        <div onclick="setTab('profile')" style="cursor:pointer">${avatar(currentUser.displayName, currentUser.color, 36)}</div>
+      </div>
+      <div id="homeActions" style="display:flex;gap:8px;padding:0 14px 10px">
+        <button onclick="showCreatePost()" style="flex:1;padding:9px;border-radius:22px;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;font-weight:800;font-size:13px;cursor:pointer;font-family:'Hind Siliguri',sans-serif;display:flex;align-items:center;justify-content:center;gap:5px">✍️ পোস্ট করুন</button>
+        <button onclick="showLive()" style="flex:1;padding:9px;border-radius:22px;border:none;background:linear-gradient(135deg,#FF4444,#FF6B6B);color:#fff;font-weight:800;font-size:13px;cursor:pointer;font-family:'Hind Siliguri',sans-serif;display:flex;align-items:center;justify-content:center;gap:5px">🔴 লাইভ করুন</button>
+        <button onclick="quickMedia()" style="padding:9px 13px;border-radius:22px;border:none;background:#f0f0f0;color:#555;font-weight:800;font-size:16px;cursor:pointer">📷</button>
+      </div>
+    </div>
+    <!-- CONTENT -->
+    <div id="content" style="padding-bottom:66px;min-height:calc(100vh - 56px)"></div>
+    <!-- BOTTOM NAV -->
+    <div style="position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:520px;background:#fff;box-shadow:0 -1px 10px rgba(0,0,0,0.08);display:flex;z-index:500">
+      ${[["home","🏠","হোম"],["reels","🎬","রিলস"],["marketplace","🛍️","মার্কেট"],["groups","👥","গ্রুপ"],["notifications","🔔","নোটিফিকেশন"]].map(([id,icon,label])=>`
+      <button onclick="setTab('${id}')" id="tab_${id}" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:9px 0 7px;border:none;background:transparent;cursor:pointer;gap:2px;border-top:2.5px solid transparent;position:relative;font-family:'Hind Siliguri',sans-serif">
+        <span style="font-size:20px">${icon}</span>
+        <span style="font-size:9px;font-weight:700;color:#aaa">${label}</span>
+        ${id==="notifications"?`<div style="position:absolute;top:6px;right:18%;width:15px;height:15px;border-radius:50%;background:#FF6B6B;color:#fff;font-size:8px;font-weight:900;display:flex;align-items:center;justify-content:center;border:2px solid #fff">7</div>`:""}
+      </button>`).join("")}
+    </div>
+  </div>`;
+  addGlobalStyles();
+  setTab("home");
+}
+
+function setTab(tab) {
+  currentTab = tab;
+  // Update nav highlight
+  document.querySelectorAll("[id^='tab_']").forEach(b=>{
+    const isActive = b.id === "tab_"+tab;
+    b.style.borderTopColor = isActive ? "#00C9A7" : "transparent";
+    b.querySelector("span:last-child").style.color = isActive ? "#00C9A7" : "#aaa";
+  });
+  // Show/hide home actions
+  const ha = document.getElementById("homeActions");
+  if(ha) ha.style.display = tab==="home" ? "flex" : "none";
+  // Render content
+  const c = document.getElementById("content");
+  if(!c) return;
+  switch(tab) {
+    case "home":         renderFeed(); break;
+    case "search":       renderSearch(); break;
+    case "reels":        renderReels(); break;
+    case "marketplace":  renderMarketplace(); break;
+    case "groups":       renderGroups(); break;
+    case "notifications":renderNotifications(); break;
+    case "messenger":    renderMessenger(); break;
+    case "profile":      renderProfile(); break;
+    default: c.innerHTML=`<div style="text-align:center;padding:40px;color:#aaa">শীঘ্রই আসছে...</div>`;
+  }
+}
+
+// ─── FEED ─────────────────────────────────────────
+function renderFeed() {
+  const c = document.getElementById("content"); if(!c)return;
+  c.innerHTML = `
+  <div id="storiesBar" style="background:#fff;padding:12px 14px;margin-bottom:8px;box-shadow:0 1px 4px rgba(0,0,0,0.04)">
+    <div style="display:flex;gap:10px;overflow-x:auto;padding-bottom:4px">
+      <button onclick="toast('স্টোরি যোগ করুন 📸')" style="display:flex;flex-direction:column;align-items:center;gap:5px;border:none;background:transparent;cursor:pointer;flex-shrink:0">
+        <div style="position:relative">${avatar(currentUser.displayName,currentUser.color,58)}
+          <div style="position:absolute;bottom:0;right:0;width:22px;height:22px;border-radius:50%;background:linear-gradient(135deg,#00C9A7,#00A3FF);display:flex;align-items:center;justify-content:center;color:#fff;font-size:15px;font-weight:900;border:2px solid #fff">+</div>
+        </div>
+        <span style="font-size:10px;font-weight:700;color:#0a0a0a;max-width:60px;text-align:center;overflow:hidden;white-space:nowrap">আপনার স্টোরি</span>
+      </button>
+      ${["Rafiq:RA:#FF6B6B","Sanjida:SI:#A78BFA","Tanvir:TH:#FBBF24","Mithila:MR:#34D399"].map(s=>{const[n,i,c_]=s.split(":");return`<button onclick="toast('${n} এর স্টোরি 👀')" style="display:flex;flex-direction:column;align-items:center;gap:5px;border:none;background:transparent;cursor:pointer;flex-shrink:0">
+        <div style="padding:2px;border-radius:50%;background:linear-gradient(135deg,#00C9A7,#00A3FF,#A78BFA)">${avatar(n,c_,58)}</div>
+        <span style="font-size:10px;font-weight:700;color:#0a0a0a;max-width:60px;text-align:center;overflow:hidden;white-space:nowrap">${n}</span>
+      </button>`;}).join("")}
+    </div>
+  </div>
+  <div id="postsContainer"><div style="text-align:center;padding:40px;color:#aaa"><div style="font-size:36px;margin-bottom:10px">⏳</div>পোস্ট লোড হচ্ছে...</div></div>`;
+
+  // Subscribe to real-time posts
+  if(unsubPosts) unsubPosts();
+  unsubPosts = subscribePosts(posts => {
+    const pc = document.getElementById("postsContainer"); if(!pc)return;
+    if(posts.length===0){pc.innerHTML=`<div style="text-align:center;padding:40px;color:#aaa"><div style="font-size:48px;margin-bottom:12px">📭</div><div style="font-weight:700;font-size:16px;color:#555">কোনো পোস্ট নেই</div><div style="font-size:13px;margin-top:8px">প্রথম পোস্ট শেয়ার করুন!</div></div>`;return;}
+    pc.innerHTML = posts.map(p=>renderPost(p)).join("");
+  });
+}
+
+function renderPost(p) {
+  const myLiked = p.likes && p.likes.includes(currentUser.uid);
+  const isOwn   = p.userId === currentUser.uid;
+  return `
+  <div style="background:#fff;margin-bottom:8px;animation:fadeUp .3s ease">
+    <div style="display:flex;align-items:center;padding:12px 16px 8px;gap:10px">
+      ${avatar(p.userName, p.userColor, 44)}
+      <div style="flex:1">
+        <div style="font-weight:900;font-size:15px;color:#0a0a0a">${p.userName||"Unknown"}</div>
+        <div style="font-size:11px;color:#aaa">${timeAgo(p.createdAt)} · ${p.privacy==="friends"?"👥":p.privacy==="only_me"?"🔒":"🌍"}${p.location?` · 📍${p.location}`:""}</div>
+      </div>
+      <button onclick="postMenu('${p.id}','${isOwn}')" style="width:34px;height:34px;border-radius:50%;border:none;background:transparent;cursor:pointer;font-size:22px;color:#aaa">⋯</button>
+    </div>
+    ${p.text?`<p style="padding:0 16px 10px;font-size:15px;color:#222;line-height:1.7">${p.text}</p>`:""}
+    ${p.mediaURL && p.mediaType==="image" ? `<img src="${p.mediaURL}" style="width:100%;max-height:420px;object-fit:cover;display:block" onerror="this.style.display='none'"/>` : ""}
+    ${p.mediaURL && p.mediaType==="video" ? `<video src="${p.mediaURL}" controls playsinline style="width:100%;max-height:420px;background:#000;display:block"></video>` : ""}
+    ${(p.likes&&p.likes.length>0)||(p.comments&&p.comments.length>0)?`<div style="display:flex;justify-content:space-between;padding:8px 16px;font-size:13px;color:#888;border-top:1px solid #f5f5f5">
+      <span>${p.likes&&p.likes.length>0?`❤️ ${p.likes.length} জন`:""}</span>
+      <span onclick="toggleComments('${p.id}')" style="cursor:pointer">${p.comments&&p.comments.length>0?`💬 ${p.comments.length}টি মন্তব্য`:""}</span>
+    </div>`:""}
+    <div style="height:1px;background:#f5f5f5"></div>
+    <div style="display:flex;padding:2px 8px">
+      <button onclick="handleLike('${p.id}',${myLiked})" style="flex:1;display:flex;flex-direction:column;align-items:center;padding:8px 0;border:none;background:transparent;cursor:pointer;gap:2px;border-radius:8px;color:${myLiked?"#FF6B6B":"#888"};font-family:'Hind Siliguri',sans-serif">
+        <span style="font-size:18px">${myLiked?"❤️":"🤍"}</span><span style="font-size:10px;font-weight:700">পছন্দ</span>
+      </button>
+      <button onclick="toggleComments('${p.id}')" style="flex:1;display:flex;flex-direction:column;align-items:center;padding:8px 0;border:none;background:transparent;cursor:pointer;gap:2px;border-radius:8px;color:#888;font-family:'Hind Siliguri',sans-serif">
+        <span style="font-size:18px">💬</span><span style="font-size:10px;font-weight:700">মন্তব্য</span>
+      </button>
+      <button onclick="handleShare('${p.id}')" style="flex:1;display:flex;flex-direction:column;align-items:center;padding:8px 0;border:none;background:transparent;cursor:pointer;gap:2px;border-radius:8px;color:#888;font-family:'Hind Siliguri',sans-serif">
+        <span style="font-size:18px">↗️</span><span style="font-size:10px;font-weight:700">শেয়ার</span>
+      </button>
+      <button onclick="toast('সেভ হয়েছে! 🔖')" style="flex:1;display:flex;flex-direction:column;align-items:center;padding:8px 0;border:none;background:transparent;cursor:pointer;gap:2px;border-radius:8px;color:#888;font-family:'Hind Siliguri',sans-serif">
+        <span style="font-size:18px">🔖</span><span style="font-size:10px;font-weight:700">সেভ</span>
+      </button>
+    </div>
+    <div id="comments_${p.id}" style="display:none;padding:0 14px 14px;border-top:1px solid #f5f5f5">
+      ${(p.comments||[]).map(c=>`<div style="display:flex;gap:8px;margin-top:10px">${avatar(c.userName,c.userColor,32)}<div style="flex:1"><div style="background:#f5f5f5;border-radius:16px;padding:8px 12px"><div style="font-weight:800;font-size:12px;color:#0a0a0a;margin-bottom:2px">${c.userName}</div><div style="font-size:13px;color:#444;line-height:1.5">${c.text}</div></div></div></div>`).join("")}
+      <div style="display:flex;gap:8px;margin-top:10px">
+        ${avatar(currentUser.displayName,currentUser.color,32)}
+        <div style="flex:1;display:flex;background:#f5f5f5;border-radius:24px;overflow:hidden;padding-right:6px;align-items:center">
+          <input id="cmt_${p.id}" placeholder="মন্তব্য লিখুন..." onkeydown="if(event.key==='Enter')submitComment('${p.id}')" style="flex:1;border:none;background:transparent;padding:9px 14px;font-size:13px;outline:none;font-family:'Hind Siliguri',sans-serif"/>
+          <button onclick="submitComment('${p.id}')" style="width:30px;height:30px;border-radius:50%;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;cursor:pointer;font-weight:900;font-size:13px">➤</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+window.handleLike = async (id, isLiked) => { try{await likePost(id,isLiked);}catch(e){toast("লাইক দেওয়া যায়নি","error");} };
+window.handleShare = (id) => toast("শেয়ার হয়েছে! 🔗");
+window.toggleComments = (id) => { const el=document.getElementById("comments_"+id); if(el) el.style.display=el.style.display==="none"?"block":"none"; };
+window.submitComment = async (id) => {
+  const inp=document.getElementById("cmt_"+id); if(!inp)return;
+  const text=inp.value.trim(); if(!text)return;
+  inp.value="";
+  try{await addComment(id,text);}catch(e){toast("মন্তব্য যোগ হয়নি","error");}
+};
+window.postMenu = (id,isOwn) => {
+  const opts = isOwn==="true"
+    ? [["🗑️ পোস্ট মুছুন",()=>{ if(confirm("পোস্ট মুছে দিবেন?")) deletePost(id).then(()=>toast("পোস্ট মুছে গেছে 🗑️")); }],["🔖 সেভ করুন",()=>toast("সেভ হয়েছে 🔖")],["🔗 লিংক কপি",()=>toast("লিংক কপি হয়েছে 🔗")]]
+    : [["🔖 সেভ করুন",()=>toast("সেভ হয়েছে 🔖")],["⚠️ রিপোর্ট",()=>toast("রিপোর্ট করা হয়েছে")],["🚫 লুকান",()=>toast("লুকানো হয়েছে")]];
+  showBottomSheet(opts);
+};
+
+// ─── CREATE POST ──────────────────────────────────
+let _mediaFile=null, _mediaType=null;
+function showCreatePost() {
+  _mediaFile=null; _mediaType=null;
+  const modal=document.createElement("div");
+  modal.id="createPostModal";
+  modal.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:2000;display:flex;align-items:flex-end;justify-content:center";
+  modal.innerHTML=`
+  <div style="width:100%;max-width:520px;background:#fff;border-radius:24px 24px 0 0;max-height:92vh;overflow-y:auto">
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:16px 20px 12px;border-bottom:1px solid #f0f0f0;position:sticky;top:0;background:#fff;z-index:1">
+      <span style="font-size:17px;font-weight:900;color:#0a0a0a">পোস্ট তৈরি করুন</span>
+      <button onclick="document.getElementById('createPostModal').remove()" style="width:32px;height:32px;border-radius:50%;border:none;background:#f0f0f0;cursor:pointer;font-weight:900;font-size:14px">✕</button>
+    </div>
+    <div style="padding:20px">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">
+        ${avatar(currentUser.displayName,currentUser.color,46)}
+        <div>
+          <div style="font-weight:900;font-size:15px;color:#0a0a0a">${currentUser.displayName}</div>
+          <select id="postPrivacy" style="border:1px solid #ddd;border-radius:8px;padding:3px 10px;font-size:12px;background:#f8f8f8;font-family:'Hind Siliguri',sans-serif;margin-top:4px">
+            <option value="public">🌍 সবাই</option><option value="friends">👥 বন্ধুরা</option><option value="only_me">🔒 শুধু আমি</option>
+          </select>
+        </div>
+      </div>
+      <textarea id="postText" placeholder="আপনার মনে কী আছে?" style="width:100%;min-height:100px;border:none;outline:none;font-size:18px;font-family:'Hind Siliguri',sans-serif;resize:none;color:#222;line-height:1.65;margin-bottom:8px;box-sizing:border-box"></textarea>
+      <input id="postFeeling" placeholder="😊 অনুভূতি (ঐচ্ছিক)" style="width:100%;border:1px solid #eee;border-radius:10px;padding:8px 12px;font-size:13px;outline:none;margin-bottom:8px;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box"/>
+      <input id="postLocation" placeholder="📍 লোকেশন (ঐচ্ছিক)" style="width:100%;border:1px solid #eee;border-radius:10px;padding:8px 12px;font-size:13px;outline:none;margin-bottom:14px;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box"/>
+      <div id="mediaPreview" style="margin-bottom:12px"></div>
+      <div id="uploadProgress" style="display:none;margin-bottom:12px">
+        <div style="height:6px;background:#f0f0f0;border-radius:3px;overflow:hidden">
+          <div id="progressBar" style="height:100%;background:linear-gradient(90deg,#00C9A7,#00A3FF);width:0%;transition:width .3s;border-radius:3px"></div>
+        </div>
+        <div id="progressText" style="font-size:12px;color:#aaa;margin-top:4px;text-align:center">আপলোড হচ্ছে... 0%</div>
+      </div>
+      <div style="border:1px solid #e8e8e8;border-radius:14px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
+        <span style="font-size:13px;font-weight:700;color:#666">যোগ করুন:</span>
+        <div style="display:flex;gap:4px">
+          <input id="mediaInput" type="file" accept="image/*,video/*" onchange="handleMediaSelect(this)" style="display:none"/>
+          ${[["📸","document.getElementById('mediaInput').click()","ছবি/ভিডিও"],["😊","toast('অনুভূতি বক্সে লিখুন')","অনুভূতি"],["📍","toast('লোকেশন বক্সে লিখুন')","লোকেশন"],["🏷️","toast('ট্যাগ যোগ করুন')","ট্যাগ"]].map(([ico,fn,lbl])=>`<button onclick="${fn}" title="${lbl}" style="width:38px;height:38px;border-radius:50%;border:none;background:transparent;cursor:pointer;font-size:20px">${ico}</button>`).join("")}
+        </div>
+      </div>
+      <button id="submitPostBtn" onclick="submitPost()" style="width:100%;padding:14px;border-radius:14px;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;font-weight:900;font-size:16px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">পোস্ট করুন 🚀</button>
+    </div>
+  </div>`;
+  document.body.appendChild(modal);
+  modal.addEventListener("click",e=>{ if(e.target===modal) modal.remove(); });
+}
+
+window.handleMediaSelect = (input) => {
+  const file=input.files[0]; if(!file)return;
+  if(file.size>500*1024*1024){toast("ফাইল সাইজ ৫০০MB এর কম হতে হবে","error");return;}
+  _mediaFile=file; _mediaType=file.type.startsWith("video/")?"video":"image";
+  const url=URL.createObjectURL(file);
+  const prev=document.getElementById("mediaPreview"); if(!prev)return;
+  prev.innerHTML=`<div style="position:relative;border-radius:16px;overflow:hidden">
+    ${_mediaType==="image"?`<img src="${url}" style="width:100%;max-height:280px;object-fit:cover;border-radius:16px">`:`<video src="${url}" controls style="width:100%;max-height:280px;border-radius:16px"></video>`}
+    <button onclick="_mediaFile=null;_mediaType=null;document.getElementById('mediaPreview').innerHTML=''" style="position:absolute;top:8px;right:8px;width:28px;height:28px;border-radius:50%;border:none;background:rgba(0,0,0,0.6);color:#fff;cursor:pointer;font-weight:900">✕</button>
+  </div>`;
+};
+
+window.submitPost = async () => {
+  const text=document.getElementById("postText")?.value.trim()||"";
+  const feeling=document.getElementById("postFeeling")?.value.trim()||"";
+  const location=document.getElementById("postLocation")?.value.trim()||"";
+  const privacy=document.getElementById("postPrivacy")?.value||"public";
+  if(!text&&!_mediaFile){toast("কিছু লিখুন অথবা মিডিয়া যোগ করুন","error");return;}
+  const btn=document.getElementById("submitPostBtn"); if(btn){btn.disabled=true;btn.textContent="পোস্ট হচ্ছে...";}
+  let mediaURL=null;
+  if(_mediaFile){
+    const prog=document.getElementById("uploadProgress"); if(prog)prog.style.display="block";
+    try{
+      mediaURL=await uploadFile(_mediaFile,`posts/${currentUser.uid}/${Date.now()}_${_mediaFile.name}`,pct=>{
+        const bar=document.getElementById("progressBar"),txt=document.getElementById("progressText");
+        if(bar)bar.style.width=pct+"%"; if(txt)txt.textContent=`আপলোড হচ্ছে... ${pct}%`;
+      });
+    }catch(e){toast("মিডিয়া আপলোড ব্যর্থ: "+e.message,"error");if(btn){btn.disabled=false;btn.textContent="পোস্ট করুন 🚀";}return;}
+  }
+  await createPost(text,mediaURL,_mediaType,feeling,location,privacy);
+  document.getElementById("createPostModal")?.remove();
+  toast("পোস্ট শেয়ার হয়েছে! 🎉");
+  if(currentTab==="home") renderFeed();
+};
+
+window.quickMedia = () => {
+  const inp=document.createElement("input"); inp.type="file"; inp.accept="image/*,video/*";
+  inp.onchange=async e=>{
+    const file=e.target.files[0]; if(!file)return;
+    toast("আপলোড হচ্ছে... ⏳","info");
+    const url=await uploadFile(file,`posts/${currentUser.uid}/${Date.now()}_${file.name}`,()=>{}).catch(()=>URL.createObjectURL(file));
+    await createPost("",url,file.type.startsWith("video/")?"video":"image","","","public");
+    toast("পোস্ট হয়েছে! 🎉");
+    if(currentTab==="home") renderFeed();
+  };
+  inp.click();
+};
+
+// ─── LIVE ─────────────────────────────────────────
+function showLive() {
+  let liveActive=false, viewers=0, liveInterval=null;
+  const modal=document.createElement("div");
+  modal.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,0.95);z-index:3000;display:flex;flex-direction:column;align-items:center;justify-content:center";
+  modal.innerHTML=`
+  <div style="width:100%;max-width:480px;background:#111;border-radius:20px;overflow:hidden">
+    <div style="position:relative;background:#000;aspect-ratio:9/16;max-height:500px;overflow:hidden">
+      <video id="liveVideo" autoplay muted playsinline style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video>
+      <div id="liveOverlay" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px">
+        <div style="font-size:48px">📹</div>
+        <div style="color:#fff;font-size:14px;font-family:'Hind Siliguri',sans-serif">ক্যামেরা লোড হচ্ছে...</div>
+      </div>
+      <div id="liveBadge" style="display:none;position:absolute;top:12px;left:12px;background:#FF4444;color:#fff;padding:5px 14px;border-radius:20px;font-weight:900;font-size:13px;font-family:'Hind Siliguri',sans-serif;display:none;align-items:center;gap:6px">
+        <span style="width:8px;height:8px;border-radius:50%;background:#fff;display:inline-block;animation:pulse 1s infinite"></span>🔴 LIVE
+      </div>
+      <div id="viewerCount" style="display:none;position:absolute;top:12px;right:12px;background:rgba(0,0,0,0.6);color:#fff;padding:5px 12px;border-radius:20px;font-size:13px;font-weight:700;font-family:'Hind Siliguri',sans-serif">👁 0</div>
+      <div id="liveCommentsFeed" style="position:absolute;bottom:16px;left:12px;right:12px;display:flex;flex-direction:column;gap:5px;max-height:160px;overflow:hidden"></div>
+    </div>
+    <div style="padding:16px;background:#111">
+      <div style="display:flex;gap:8px;margin-bottom:12px">
+        <input id="liveCommentInput" placeholder="লাইভে মন্তব্য করুন..." onkeydown="if(event.key==='Enter'&&this.value.trim()){addLiveComment(this.value);this.value='';}" style="flex:1;background:#222;border:none;border-radius:20px;padding:10px 16px;color:#fff;font-size:13px;outline:none;font-family:'Hind Siliguri',sans-serif"/>
+        <button onclick="if(document.getElementById('liveCommentInput').value.trim()){addLiveComment(document.getElementById('liveCommentInput').value);document.getElementById('liveCommentInput').value='';}" style="width:40px;height:40px;border-radius:50%;border:none;background:#222;cursor:pointer;font-size:20px">❤️</button>
+      </div>
+      <div style="display:flex;gap:10px">
+        <button id="liveToggleBtn" onclick="toggleLive()" style="flex:1;padding:13px;border-radius:12px;border:none;background:linear-gradient(135deg,#FF4444,#FF6B6B);color:#fff;font-weight:900;font-size:15px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">🔴 লাইভ শুরু করুন</button>
+        <button onclick="stopLive()" style="padding:13px 20px;border-radius:12px;border:none;background:#222;color:#aaa;font-weight:700;cursor:pointer;font-family:'Hind Siliguri',sans-serif">বন্ধ</button>
+      </div>
+    </div>
+  </div>`;
+  document.body.appendChild(modal);
+
+  // Camera
+  navigator.mediaDevices?.getUserMedia({video:true,audio:true}).then(stream=>{
+    const v=document.getElementById("liveVideo"); if(v){v.srcObject=stream;} window._liveStream=stream;
+    document.getElementById("liveOverlay").style.display="none";
+  }).catch(()=>toast("ক্যামেরা অ্যাক্সেস দিন 📷","error"));
+
+  window.toggleLive = () => {
+    liveActive=!liveActive;
+    const btn=document.getElementById("liveToggleBtn");
+    const badge=document.getElementById("liveBadge");
+    const viewerEl=document.getElementById("viewerCount");
+    if(liveActive){
+      viewers=1;btn.textContent="⏹ লাইভ শেষ করুন";btn.style.background="#333";
+      if(badge){badge.style.display="flex";}
+      if(viewerEl){viewerEl.style.display="block";}
+      toast("🔴 লাইভ শুরু হয়েছে! বন্ধুরা দেখছে!");
+      liveInterval=setInterval(()=>{
+        viewers+=Math.floor(Math.random()*4);
+        if(viewerEl) viewerEl.textContent=`👁 ${viewers.toLocaleString()}`;
+        const msgs=["🔥 দারুণ!","❤️ ভালোবাসি!","👏 অসাধারণ!","😍 বেস্ট!","💯 পারফেক্ট!"];
+        const names=["Rafiq","Sanjida","Tanvir","Mithila","Karim"];
+        addLiveComment(`${names[~~(Math.random()*5)]}: ${msgs[~~(Math.random()*5)]}`);
+      },2000);
+    } else {
+      clearInterval(liveInterval);
+      if(badge){badge.style.display="none";}
+      if(viewerEl){viewerEl.style.display="none";}
+      btn.textContent="🔴 লাইভ শুরু করুন";btn.style.background="linear-gradient(135deg,#FF4444,#FF6B6B)";
+      toast(`লাইভ শেষ। ${viewers} জন দেখেছেন 👋`);
+      liveActive=false;
+    }
+  };
+
+  window.addLiveComment = (text) => {
+    const feed=document.getElementById("liveCommentsFeed"); if(!feed)return;
+    const d=document.createElement("div");
+    d.style.cssText="background:rgba(0,0,0,0.6);backdrop-filter:blur(8px);color:#fff;padding:5px 12px;border-radius:20px;font-size:12px;font-weight:600;font-family:'Hind Siliguri',sans-serif;animation:fadeUp .4s ease";
+    d.textContent=text; feed.appendChild(d);
+    if(feed.children.length>6) feed.removeChild(feed.firstChild);
+  };
+
+  window.stopLive = () => {
+    clearInterval(liveInterval);
+    window._liveStream?.getTracks().forEach(t=>t.stop());
+    modal.remove();
+  };
+}
+
+// ─── REELS ────────────────────────────────────────
+function renderReels() {
+  const c=document.getElementById("content"); if(!c)return;
+  const stored=JSON.parse(localStorage.getItem("meshkat_reels")||"[]");
+  c.innerHTML=`<div style="padding:16px">
+    <input id="reelFileInput" type="file" accept="video/*" onchange="uploadReel(this)" style="display:none"/>
+    <button onclick="document.getElementById('reelFileInput').click()" style="width:100%;padding:20px;border-radius:18px;border:2.5px dashed #00C9A7;background:linear-gradient(135deg,rgba(0,201,167,0.06),rgba(0,163,255,0.06));cursor:pointer;margin-bottom:16px;font-family:'Hind Siliguri',sans-serif;text-align:center">
+      <div style="font-size:36px;margin-bottom:6px">🎬</div>
+      <div style="font-weight:900;font-size:16px;color:#00C9A7">রিলস আপলোড করুন</div>
+      <div style="font-size:12px;color:#aaa;margin-top:4px">আপনার ভিডিও ক্লিপ শেয়ার করুন</div>
+    </button>
+    ${stored.length===0?`<div style="text-align:center;padding:40px;color:#aaa"><div style="font-size:56px;margin-bottom:12px">📹</div><div style="font-weight:700;font-size:16px;color:#555">কোনো রিলস নেই</div></div>`
+    :stored.map(r=>`<div style="background:#fff;border-radius:18px;margin-bottom:12px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,0.07)">
+      <video src="${r.src}" controls playsinline style="width:100%;max-height:480px;background:#000;display:block"></video>
+      <div style="padding:10px 16px;display:flex;align-items:center;justify-content:space-between">
+        <div style="display:flex;align-items:center;gap:8px">${avatar(currentUser.displayName,currentUser.color,32)}<div><div style="font-weight:800;font-size:13px">${currentUser.displayName}</div><div style="font-size:11px;color:#aaa">👁 ${r.views||0} ভিউ</div></div></div>
+        <div style="display:flex;gap:12px">
+          <button onclick="this.textContent=this.textContent.includes('🤍')?'❤️ '+((parseInt(this.textContent.replace(/\D/g,''))||0)+1):'🤍 '+Math.max(0,(parseInt(this.textContent.replace(/\D/g,''))||0)-1)" style="border:none;background:transparent;cursor:pointer;font-size:18px;color:#aaa;display:flex;align-items:center;gap:4px">🤍 0</button>
+          <button onclick="toast('শেয়ার হয়েছে! 🔗')" style="border:none;background:transparent;cursor:pointer;font-size:18px">🔗</button>
+        </div>
+      </div>
+    </div>`).join("")}
+  </div>`;
+
+  window.uploadReel = async (input) => {
+    const file=input.files[0]; if(!file)return;
+    toast("রিলস আপলোড হচ্ছে... ⏳","info");
+    const src=await uploadFile(file,`reels/${currentUser.uid}/${Date.now()}_${file.name}`,()=>{}).catch(()=>URL.createObjectURL(file));
+    const reels=JSON.parse(localStorage.getItem("meshkat_reels")||"[]");
+    reels.unshift({id:Date.now(),src,name:file.name,views:Math.floor(Math.random()*500)+50});
+    localStorage.setItem("meshkat_reels",JSON.stringify(reels));
+    renderReels(); toast("রিলস আপলোড হয়েছে! 🎬");
+  };
+}
+
+// ─── MARKETPLACE ──────────────────────────────────
+function renderMarketplace() {
+  const c=document.getElementById("content"); if(!c)return;
+  const items=[["📱","iPhone 14 Pro","৳৮৫,০০০","ঢাকা","Tanvir"],["🏍️","Honda CB150","৳১,২০,০০০","চট্টগ্রাম","Rafiq"],["🏠","বাসা ভাড়া - ধানমন্ডি","৳২২,০০০/মাস","ঢাকা","Sanjida"],["📷","Canon DSLR Camera","৳৩৫,০০০","রাজশাহী","Mithila"],["💻","MacBook Pro M2","৳১,৮০,০০০","ঢাকা","Imran"],["🛋️","সোফা সেট","৳১৫,০০০","সিলেট","Karim"]];
+  c.innerHTML=`<div>
+    <div style="padding:14px 16px;background:#fff;margin-bottom:8px">
+      <div style="font-weight:900;font-size:20px;color:#0a0a0a;margin-bottom:12px">মার্কেটপ্লেস</div>
+      <input placeholder="🔍 পণ্য খুঁজুন..." style="width:100%;border:1.5px solid #e0e0e0;border-radius:12px;padding:10px 16px;font-size:14px;outline:none;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#e0e0e0'"/>
+    </div>
+    <div style="padding:0 12px 12px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      ${items.map(([ico,title,price,loc,seller])=>`<div onclick="toast('${title} — ${price}')" style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,0.06);cursor:pointer">
+        <div style="height:110px;background:linear-gradient(135deg,#f8f8f8,#e8e8e8);display:flex;align-items:center;justify-content:center;font-size:44px">${ico}</div>
+        <div style="padding:10px 12px">
+          <div style="font-weight:800;font-size:13px;color:#0a0a0a;margin-bottom:2px">${title}</div>
+          <div style="font-weight:900;font-size:15px;color:#00C9A7;margin-bottom:2px">${price}</div>
+          <div style="font-size:11px;color:#aaa">📍${loc} · ${seller}</div>
+        </div>
+      </div>`).join("")}
+    </div>
+    <div style="padding:0 12px 16px">
+      <button onclick="toast('আপনার পণ্য লিস্ট করুন 📦')" style="width:100%;padding:14px;border-radius:14px;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;font-weight:900;font-size:15px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">+ আপনার পণ্য বিক্রি করুন</button>
+    </div>
+  </div>`;
+}
+
+// ─── GROUPS ───────────────────────────────────────
+function renderGroups() {
+  const c=document.getElementById("content"); if(!c)return;
+  const groups=[["📸","বাংলা ফটোগ্রাফি","1,240","#FF6B6B"],["🍛","ঢাকা ফুডিজ","5,670","#FBBF24"],["🌍","বাংলাদেশ ট্রাভেল","8,900","#34D399"],["💻","টেক কমিউনিটি","3,200","#00A3FF"],["⚽","ফুটবল প্রেমীরা","12,400","#FF6B6B"],["🎵","বাংলা মিউজিক","7,800","#A78BFA"]];
+  c.innerHTML=`<div style="padding:16px">
+    <div style="font-weight:900;font-size:20px;color:#0a0a0a;margin-bottom:16px">গ্রুপ</div>
+    ${groups.map(([ico,name,members,color])=>`<div style="display:flex;align-items:center;gap:12px;padding:12px;background:#fff;border-radius:14px;margin-bottom:10px;box-shadow:0 1px 6px rgba(0,0,0,0.05)">
+      <div style="width:52px;height:52px;border-radius:14px;background:${color};display:flex;align-items:center;justify-content:center;font-size:26px">${ico}</div>
+      <div style="flex:1"><div style="font-weight:800;font-size:15px;color:#0a0a0a">${name}</div><div style="font-size:12px;color:#aaa">${members} সদস্য</div></div>
+      <button onclick="this.textContent=this.textContent==='যোগ দিন'?'✓ যোগ হয়েছে':'যোগ দিন';toast(this.textContent.includes('✓')?'${name}-এ যোগ দিয়েছেন! 🎉':'${name} ছেড়ে দিয়েছেন')" style="padding:8px 16px;border-radius:20px;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;font-weight:700;font-size:13px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">যোগ দিন</button>
+    </div>`).join("")}
+  </div>`;
+}
+
+// ─── NOTIFICATIONS ────────────────────────────────
+function renderNotifications() {
+  const c=document.getElementById("content"); if(!c)return;
+  const notifs=[["❤️","Rafiq Ahmed আপনার পোস্টে লাইক দিয়েছেন","৫ মিনিট আগে",false,"u2"],["💬","Sanjida Islam মন্তব্য করেছেন: 'দারুণ পোস্ট! 😍'","১৫ মিনিট আগে",false,"u3"],["👥","Tanvir Hassan বন্ধু হতে চান","১ ঘন্টা আগে",false,"u4"],["🔔","Mithila Rahman আপনার পোস্ট শেয়ার করেছেন","২ ঘন্টা আগে",true,"u5"],["🎂","আজকে Rafiq Ahmed এর জন্মদিন 🎉","৩ ঘন্টা আগে",true,null],["👍","আপনার পোস্টে ৫০ জন লাইক দিয়েছেন!","৫ ঘন্টা আগে",true,null]];
+  c.innerHTML=`<div>
+    <div style="padding:16px 16px 8px;display:flex;justify-content:space-between;align-items:center"><span style="font-size:20px;font-weight:900;color:#0a0a0a">নোটিফিকেশন</span><button onclick="document.querySelectorAll('.notif-item').forEach(el=>el.style.background='#fff');document.getElementById('tab_notifications').querySelector('div[style*=FF6B6B]')?.remove()" style="border:none;background:transparent;color:#00C9A7;font-weight:700;font-size:13px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">সব পড়া হয়েছে</button></div>
+    ${notifs.map(([ico,text,time,read])=>`<div class="notif-item" onclick="this.style.background='#fff'" style="display:flex;align-items:center;gap:12px;padding:12px 16px;background:${read?"#fff":"#f0fff8"};border-bottom:1px solid #f5f5f5;cursor:pointer">
+      <div style="width:48px;height:48px;border-radius:50%;background:#f0f0f0;display:flex;align-items:center;justify-content:center;font-size:24px;flex-shrink:0">${ico}</div>
+      <div style="flex:1"><div style="font-size:13px;color:#333;line-height:1.5;font-weight:${read?400:700}">${text}</div><div style="font-size:11px;color:${read?"#aaa":"#00C9A7"};margin-top:2px;font-weight:700">${time}</div></div>
+      ${!read?`<div style="width:10px;height:10px;border-radius:50%;background:#00C9A7;flex-shrink:0"></div>`:""}
+    </div>`).join("")}
+  </div>`;
+}
+
+// ─── MESSENGER ────────────────────────────────────
+function renderMessenger(activeUserId=null) {
+  const c=document.getElementById("content"); if(!c)return;
+  const friends=[{id:"u2",name:"Rafiq Ahmed",color:"#FF6B6B",online:true},{id:"u3",name:"Sanjida Islam",color:"#A78BFA",online:true},{id:"u4",name:"Tanvir Hassan",color:"#FBBF24",online:false},{id:"u5",name:"Mithila Rahman",color:"#34D399",online:true}];
+  const allMsgs=JSON.parse(localStorage.getItem("meshkat_msgs")||"{}");
+
+  if(activeUserId){
+    const friend=friends.find(f=>f.id===activeUserId)||{name:"Unknown",color:"#aaa"};
+    const msgs=allMsgs[activeUserId]||[];
+    c.innerHTML=`<div style="display:flex;flex-direction:column;height:calc(100vh - 122px)">
+      <div style="display:flex;align-items:center;gap:10px;padding:10px 14px;background:#fff;border-bottom:1px solid #f5f5f5;position:sticky;top:0;z-index:10">
+        <button onclick="renderMessenger()" style="border:none;background:transparent;cursor:pointer;font-size:22px;color:#333">←</button>
+        ${avatar(friend.name,friend.color,42)}
+        <div style="flex:1"><div style="font-weight:900;font-size:15px">${friend.name}</div><div style="font-size:11px;color:${friend.online?"#22c55e":"#aaa"}">${friend.online?"অনলাইন":"অফলাইন"}</div></div>
+        <button onclick="toast('ভয়েস কল 📞')" style="width:38px;height:38px;border:none;background:#f5f5f5;border-radius:50%;cursor:pointer;font-size:18px">📞</button>
+        <button onclick="toast('ভিডিও কল 📹')" style="width:38px;height:38px;border:none;background:#f5f5f5;border-radius:50%;cursor:pointer;font-size:18px">📹</button>
+      </div>
+      <div id="msgList" style="flex:1;overflow-y:auto;padding:14px 12px;background:#f5f7fb">
+        ${msgs.map(m=>`<div style="display:flex;justify-content:${m.from==="me"?"flex-end":"flex-start"};margin-bottom:8px">
+          <div style="max-width:68%;padding:10px 14px;border-radius:${m.from==="me"?"18px 18px 4px 18px":"18px 18px 18px 4px"};background:${m.from==="me"?"linear-gradient(135deg,#00C9A7,#00A3FF)":"#fff"};color:${m.from==="me"?"#fff":"#333"};font-size:14px;line-height:1.5;box-shadow:0 2px 8px rgba(0,0,0,0.08)">
+            ${m.type==="image"?`<img src="${m.src}" style="max-width:200px;border-radius:10px;display:block">`:`<span style="font-family:'Hind Siliguri',sans-serif">${m.text}</span>`}
+          </div>
+        </div>`).join("")}
+      </div>
+      <div style="padding:10px 12px;background:#fff;border-top:1px solid #f5f5f5;display:flex;gap:8px;align-items:center">
+        <input id="msgImgInput" type="file" accept="image/*" onchange="sendMsgImg('${activeUserId}',this)" style="display:none"/>
+        <button onclick="document.getElementById('msgImgInput').click()" style="width:38px;height:38px;border:none;background:#f5f5f5;border-radius:50%;cursor:pointer;font-size:18px">📷</button>
+        <button onclick="toast('😊')" style="width:38px;height:38px;border:none;background:#f5f5f5;border-radius:50%;cursor:pointer;font-size:18px">😊</button>
+        <div style="flex:1;display:flex;background:#f5f5f5;border-radius:24px;overflow:hidden;padding-right:6px;align-items:center">
+          <input id="msgInput_${activeUserId}" placeholder="মেসেজ লিখুন..." onkeydown="if(event.key==='Enter')sendMsg('${activeUserId}')" style="flex:1;border:none;background:transparent;padding:10px 14px;font-size:14px;outline:none;font-family:'Hind Siliguri',sans-serif"/>
+        </div>
+        <button onclick="sendMsg('${activeUserId}')" style="width:40px;height:40px;border-radius:50%;border:none;background:linear-gradient(135deg,#00C9A7,#00A3FF);color:#fff;cursor:pointer;font-weight:900;font-size:16px">➤</button>
+      </div>
+    </div>`;
+    document.getElementById("msgList")?.scrollTo(0,99999);
+    return;
+  }
+
+  c.innerHTML=`<div>
+    <div style="padding:14px 16px;background:#fff;border-bottom:1px solid #f5f5f5">
+      <div style="font-weight:900;font-size:20px;color:#0a0a0a;margin-bottom:12px">মেসেজ</div>
+      <input placeholder="🔍 মেসেজ খুঁজুন..." style="width:100%;border:1.5px solid #e0e0e0;border-radius:12px;padding:10px 14px;font-size:14px;outline:none;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box" onfocus="this.style.borderColor='#00C9A7'" onblur="this.style.borderColor='#e0e0e0'"/>
+    </div>
+    ${friends.map(f=>{const last=(allMsgs[f.id]||[]).slice(-1)[0];return`<div onclick="renderMessenger('${f.id}')" style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid #f9f9f9;cursor:pointer;background:#fff">
+      <div style="position:relative">${avatar(f.name,f.color,52)}${f.online?`<div style="position:absolute;bottom:2px;right:2px;width:12px;height:12px;border-radius:50%;background:#34D399;border:2px solid #fff"></div>`:""}
+      </div>
+      <div style="flex:1;min-width:0"><div style="font-weight:900;font-size:15px;color:#0a0a0a">${f.name}</div><div style="font-size:13px;color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${last?last.text:"মেসেজ শুরু করুন..."}</div></div>
+      <div style="font-size:10px;color:#ccc">${last?"এইমাত্র":""}</div>
+    </div>`}).join("")}
+  </div>`;
+
+  window.sendMsg = (userId) => {
+    const inp=document.getElementById("msgInput_"+userId); if(!inp)return;
+    const text=inp.value.trim(); if(!text)return; inp.value="";
+    const msgs=JSON.parse(localStorage.getItem("meshkat_msgs")||"{}");
+    if(!msgs[userId]) msgs[userId]=[];
+    msgs[userId].push({id:Date.now(),from:"me",text,time:"এইমাত্র",type:"text"});
+    localStorage.setItem("meshkat_msgs",JSON.stringify(msgs));
+    setTimeout(()=>{
+      const replies=["😊 ঠিক আছে!","হ্যাঁ বলুন!","আচ্ছা 👍","কেমন আছেন?","আলহামদুলিল্লাহ!","দারুণ! 🔥"];
+      msgs[userId].push({id:Date.now()+1,from:userId,text:replies[~~(Math.random()*replies.length)],time:"এইমাত্র",type:"text"});
+      localStorage.setItem("meshkat_msgs",JSON.stringify(msgs));
+      renderMessenger(userId);
+    },1200);
+    renderMessenger(userId);
+  };
+
+  window.sendMsgImg = async (userId, input) => {
+    const file=input.files[0]; if(!file)return;
+    const src=await uploadFile(file,`msgs/${currentUser.uid}/${Date.now()}`,()=>{}).catch(()=>URL.createObjectURL(file));
+    const msgs=JSON.parse(localStorage.getItem("meshkat_msgs")||"{}");
+    if(!msgs[userId]) msgs[userId]=[];
+    msgs[userId].push({id:Date.now(),from:"me",type:"image",src,time:"এইমাত্র"});
+    localStorage.setItem("meshkat_msgs",JSON.stringify(msgs));
+    renderMessenger(userId);
+  };
+}
+
+// ─── SEARCH ───────────────────────────────────────
+function renderSearch() {
+  const c=document.getElementById("content"); if(!c)return;
+  c.innerHTML=`<div>
+    <div style="padding:12px 16px;background:#fff;border-bottom:1px solid #f5f5f5">
+      <input id="searchInput" autofocus oninput="doSearch(this.value)" placeholder="Meshkat-এ খুঁজুন..." style="width:100%;border:1.5px solid #00C9A7;border-radius:12px;padding:11px 16px;font-size:15px;outline:none;font-family:'Hind Siliguri',sans-serif;box-sizing:border-box"/>
+    </div>
+    <div id="searchResults">
+      <div style="padding:16px"><div style="font-weight:700;font-size:14px;color:#aaa;margin-bottom:12px">সাম্প্রতিক খোঁজ</div>
+      ${["Dhaka","বাংলাদেশ","ফুটবল","রান্না","ভ্রমণ"].map(s=>`<button onclick="document.getElementById('searchInput').value='${s}';doSearch('${s}')" style="display:flex;align-items:center;gap:12px;padding:10px 0;border:none;background:transparent;cursor:pointer;width:100%;font-family:'Hind Siliguri',sans-serif">
+        <div style="width:36px;height:36px;border-radius:50%;background:#f0f0f0;display:flex;align-items:center;justify-content:center;font-size:16px">🔍</div>
+        <span style="font-size:15px;color:#333">${s}</span>
+      </button>`).join("")}
+      </div>
+    </div>
+  </div>`;
+
+  window.doSearch = (q) => {
+    const r=document.getElementById("searchResults"); if(!r)return;
+    if(!q.trim()){r.innerHTML=`<div style="text-align:center;padding:40px;color:#aaa"><div style="font-size:48px;margin-bottom:10px">🔍</div><div>কিছু লিখুন</div></div>`;return;}
+    const users=[{name:"Rafiq Ahmed",bio:"ফুটবল প্রেমী ⚽",color:"#FF6B6B"},{name:"Sanjida Islam",bio:"বই পড়তে ভালোবাসি 📚",color:"#A78BFA"},{name:"Tanvir Hassan",bio:"ফটোগ্রাফার 📷",color:"#FBBF24"}].filter(u=>u.name.toLowerCase().includes(q.toLowerCase())||u.bio.includes(q));
+    r.innerHTML=users.length?users.map(u=>`<div onclick="toast('${u.name} এর প্রোফাইল')" style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid #f5f5f5;background:#fff;cursor:pointer">${avatar(u.name,u.color,46)}<div><div style="font-weight:800;font-size:15px">${u.name}</div><div style="font-size:12px;color:#aaa">${u.bio}</div></div></div>`).join("")
+    :`<div style="text-align:center;padding:40px;color:#aaa"><div style="font-size:48px;margin-bottom:10px">🔍</div><div style="font-weight:700;font-size:15px">"${q}" এর কোনো ফলাফল নেই</div></div>`;
+  };
+}
+
+// ─── PROFILE ──────────────────────────────────────
+function renderProfile() {
+  const c=document.getElementById("content"); if(!c)return;
+  const myPosts=JSON.parse(localStorage.getItem("meshkat_posts")||"[]").filter(p=>p.userId===currentUser.uid);
+  const fbPosts=[];// firestore posts would be merged
+  c.innerHTML=`<div style="padding-bottom:20px">
+    <div style="height:180px;background:linear-gradient(135deg,${currentUser.color},#00A3FF);position:relative;cursor:pointer" onclick="toast('কভার ফটো পরিবর্তন করুন 🖼️')">
+      <div style="position:absolute;bottom:10px;right:14px;background:rgba(0,0,0,0.5);color:#fff;padding:5px 12px;border-radius:20px;font-size:12px;font-weight:700">📷 কভার পরিবর্তন</div>
+    </div>
+    <div style="background:#fff;padding:0 16px 16px;position:relative">
+      <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:-36px;margin-bottom:12px">
+        <div style="background:#fff;border-radius:50%;padding:4px;cursor:pointer" onclick="toast('প্রোফাইল ছবি পরিবর্তন করুন 📷')">${avatar(currentUser.displayName,currentUser.color,80)}</div>
+        <button onclick="toast('প্রোফাইল এডিট করুন ✏️')" style="padding:9px 20px;border-radius:20px;border:none;background:#f0f0f0;color:#333;font-weight:800;font-size:13px;cursor:pointer;font-family:'Hind Siliguri',sans-serif">✏️ এডিট</button>
+      </div>
+      <div style="font-weight:900;font-size:22px;color:#0a0a0a">${currentUser.displayName}</div>
+      <div style="font-size:14px;color:#666;margin-top:4px">${currentUser.email}</div>
+      <div style="display:flex;gap:24px;margin-top:14px">
+        ${[["পোস্ট",myPosts.length],["বন্ধু","৫"],["ফলোয়ার","২৪৭"],["ফলোয়িং","৮৯"]].map(([l,v])=>`<div style="text-align:center;cursor:pointer" onclick="toast('${v} ${l}')"><div style="font-weight:900;font-size:20px;color:#0a0a0a">${v}</div><div style="font-size:11px;color:#aaa">${l}</div></div>`).join("")}
+      </div>
+    </div>
+    <div style="background:#fff;margin-top:8px;padding:8px 0">
+      ${[["📸","ছবি ও ভিডিও"],["👥","বন্ধুরা"],["🔖","সেভ করা"],["⚙️","সেটিংস"],["🔒","গোপনীয়তা"],["🌙","ডার্ক মোড"]].map(([ico,lbl])=>`<button onclick="toast('${lbl} খোলা হচ্ছে...')" style="display:flex;align-items:center;gap:14px;padding:13px 20px;border:none;background:transparent;width:100%;text-align:left;cursor:pointer;font-family:'Hind Siliguri',sans-serif;border-bottom:1px solid #f9f9f9"><span style="font-size:22px">${ico}</span><span style="font-weight:700;font-size:15px">${lbl}</span><span style="margin-left:auto;color:#ccc;font-size:16px">›</span></button>`).join("")}
+      <button onclick="if(confirm('লগআউট করবেন?'))doLogout()" style="display:flex;align-items:center;gap:14px;padding:13px 20px;border:none;background:transparent;width:100%;text-align:left;cursor:pointer;font-family:'Hind Siliguri',sans-serif;color:#FF6B6B"><span style="font-size:22px">🚪</span><span style="font-weight:700;font-size:15px">লগআউট</span></button>
+    </div>
+    ${myPosts.length>0?`<div style="background:#fff;margin-top:8px;padding:14px 16px 4px"><div style="font-weight:900;font-size:16px;color:#0a0a0a;margin-bottom:12px">আমার পোস্ট (${myPosts.length})</div></div>
+    ${myPosts.map(p=>`<div style="background:#fff;padding:14px 16px;margin-top:1px;border-bottom:1px solid #f5f5f5">
+      <p style="font-size:14px;color:#333;line-height:1.6;margin-bottom:6px">${p.text||""}</p>
+      ${p.mediaURL&&p.mediaType==="image"?`<img src="${p.mediaURL}" style="width:100%;border-radius:10px;max-height:200px;object-fit:cover" onerror="this.style.display='none'">`:""}
+      ${p.mediaURL&&p.mediaType==="video"?`<video src="${p.mediaURL}" controls style="width:100%;border-radius:10px;max-height:200px"></video>`:""}
+      <div style="font-size:12px;color:#aaa;margin-top:6px">❤️ ${(p.likes||[]).length} · 💬 ${(p.comments||[]).length} · ${timeAgo(p.createdAt)}</div>
+    </div>`).join("")}`:""}
+  </div>`;
+}
+
+// ─── BOTTOM SHEET ─────────────────────────────────
+function showBottomSheet(options) {
+  const bs=document.createElement("div");
+  bs.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:4000;display:flex;align-items:flex-end;justify-content:center";
+  bs.innerHTML=`<div style="width:100%;max-width:520px;background:#fff;border-radius:24px 24px 0 0;padding:8px 0 24px">
+    <div style="width:40px;height:4px;background:#e0e0e0;border-radius:2px;margin:12px auto 16px"></div>
+    ${options.map(([label,_])=>`<button data-action="${label}" style="display:block;width:100%;text-align:left;padding:14px 24px;border:none;background:transparent;cursor:pointer;font-size:15px;font-family:'Hind Siliguri',sans-serif;font-weight:700;color:${label.includes("মুছুন")?"#FF6B6B":"#333"};border-bottom:1px solid #f9f9f9">${label}</button>`).join("")}
+    <button onclick="this.closest('div').parentElement.remove()" style="display:block;width:100%;text-align:center;padding:14px 24px;border:none;background:transparent;cursor:pointer;font-size:15px;font-family:'Hind Siliguri',sans-serif;font-weight:700;color:#aaa;margin-top:4px">বাতিল</button>
+  </div>`;
+  document.body.appendChild(bs);
+  bs.addEventListener("click",e=>{
+    const btn=e.target.closest("[data-action]");
+    if(btn){ const opt=options.find(o=>o[0]===btn.dataset.action); opt&&opt[1](); bs.remove(); }
+    else if(e.target===bs) bs.remove();
+  });
+}
+
+// ─── GLOBAL STYLES ────────────────────────────────
+function addGlobalStyles() {
+  if(document.getElementById("meshkatStyles")) return;
+  const s=document.createElement("style");
+  s.id="meshkatStyles";
+  s.textContent=`
+    @import url('https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Exo+2:wght@800;900&display=swap');
+    *{box-sizing:border-box;margin:0;padding:0;}
+    body{background:#f0f2f5;font-family:'Hind Siliguri',sans-serif;-webkit-tap-highlight-color:transparent;}
+    textarea{resize:none;}
+    ::-webkit-scrollbar{width:3px;}
+    ::-webkit-scrollbar-thumb{background:#d0d0d0;border-radius:2px;}
+    @keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes toastIn{from{opacity:0;transform:translateX(-50%) scale(.85)}to{opacity:1;transform:translateX(-50%) scale(1)}}
+    @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    @keyframes splashPop{from{opacity:0;transform:scale(.5)}to{opacity:1;transform:scale(1)}}
+    @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+    button:active{transform:scale(.97);}
+    input,textarea,select{font-family:'Hind Siliguri',sans-serif;}
+  `;
+  document.head.appendChild(s);
+}
+
+// Make functions global
+window.renderLogin=renderLogin;
+window.renderRegister=renderRegister;
+window.doLogout=doLogout;
+window.showCreatePost=showCreatePost;
+window.showLive=showLive;
+window.setTab=setTab;
+window.quickMedia=window.quickMedia||function(){};
+window.toast=toast;
+
+// ── START ─────────────────────────────────────────
+renderSplash();
+</script>
+</head>
+<body></body>
+</html>
